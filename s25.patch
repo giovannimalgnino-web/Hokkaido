@@ -1,0 +1,520 @@
+diff --git a/docs/android/S25.md b/docs/android/S25.md
+new file mode 100644
+index 0000000..abee80b
+--- /dev/null
++++ b/docs/android/S25.md
+@@ -0,0 +1,20 @@
++# Galaxy S25 (Snapdragon 8 Elite, Adreno 830) notes
++
++Changes in this build on top of Hokkaido:
++
++- **GPU clock floor.** While the GPU has work its clock is held at a floor (default: the highest
++  clock), so it does not clock down while it waits for the emulator's GPU thread and every frame's
++  GPU part gets slower. Qualcomm's driver: `VK_QCOM_queue_perf_hint`. Turnip: the Adreno kernel
++  driver's power constraint (KGSL), sent again every 30 frames. Method from Banana Native
++  (`vka_dev.c`). Costs power and heat: lower it in `env.txt` with `EDEN_NX2_GPU_FLOOR=75` (or 50;
++  0 turns it off). `EDEN_NX2_GPU_FLOOR_KGSL=0` leaves the Turnip path off.
++- **Turnip on Adreno 830 defaults to sysmem.** With a Turnip driver (`libvulkan_freedreno.so`) on an
++  Adreno 830, `TU_DEBUG=sysmem` is set unless you set `TU_DEBUG` yourself (Turnip settings or
++  `env.txt`): A8xx Turnip builds report GPU hangs and page-fault garbage with GMEM rendering on the
++  A830. `HOKKAIDO_A830_SYSMEM=0` in `env.txt` turns this off. Qualcomm's driver is not affected.
++- **More driver sources** in the GPU driver manager: Whitebelyash Turnip (now
++  `whitebelyash/AdrenoToolsDrivers`, the A8xx Turnip stack) and Banner's Turnip (latest Mesa with
++  that stack; pick the `-A8xx` ZIP).
++
++`env.txt` lives in `Android/data/dev.lichii.android/files/` (one `KEY=VALUE` per line, `#` for
++comments) and is read when the app starts.
+diff --git a/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/DriverFetcherFragment.kt b/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/DriverFetcherFragment.kt
+index eacc64a..a40b439 100644
+--- a/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/DriverFetcherFragment.kt
++++ b/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/DriverFetcherFragment.kt
+@@ -70,7 +70,11 @@ class DriverFetcherFragment : Fragment() {
+         DriverRepo("GameHub Adreno 8xx", "crueter/GameHub-8Elite-Drivers", 1),
+         DriverRepo("KIMCHI Turnip", "K11MCH1/AdrenoToolsDrivers", 2, true, SortMode.PublishTime),
+         DriverRepo("Weab-Chan Freedreno", "Weab-chan/freedreno_turnip-CI", 3),
+-        DriverRepo("Whitebelyash Turnip", "whitebelyash/freedreno_turnip-CI", sort=4, false, SortMode.PublishTime),
++        // Renamed upstream (freedreno_turnip-CI -> AdrenoToolsDrivers): the A8xx Turnip stack
++        // (Snapdragon 8 Elite: Adreno 840/830/829/825/810).
++        DriverRepo("Whitebelyash Turnip", "whitebelyash/AdrenoToolsDrivers", sort=4, false, SortMode.PublishTime),
++        // Latest Mesa rebuilt with that A8xx stack; pick the "-A8xx" ZIP for Snapdragon 8 Elite.
++        DriverRepo("Banner's Turnip (A8xx)", "The412Banner/Banners-Turnip", sort=5, false, SortMode.PublishTime),
+     )
+ 
+     private val driverMap = listOf(
+diff --git a/src/android/app/src/main/jni/native.cpp b/src/android/app/src/main/jni/native.cpp
+index d9d58e0..a490804 100644
+--- a/src/android/app/src/main/jni/native.cpp
++++ b/src/android/app/src/main/jni/native.cpp
+@@ -810,12 +810,61 @@ jboolean Java_org_yuzu_yuzu_1emu_NativeLibrary_doesUpdateMatchProgram(JNIEnv* en
+     return false;
+ }
+ 
++namespace {
++// "Adreno830v2" etc. from the KGSL sysfs node; empty when it can't be read.
++std::string ReadAdrenoModel() {
++    for (const char* path : {"/sys/class/kgsl/kgsl-3d0/gpu_model",
++                             "/sys/kernel/gpu/gpu_model"}) {
++        if (FILE* file = std::fopen(path, "re")) {
++            char buffer[64]{};
++            const size_t n = std::fread(buffer, 1, sizeof(buffer) - 1, file);
++            std::fclose(file);
++            std::string model(buffer, n);
++            while (!model.empty() && (model.back() == '\n' || model.back() == ' ')) {
++                model.pop_back();
++            }
++            if (!model.empty()) {
++                return model;
++            }
++        }
++    }
++    return {};
++}
++
++void ApplyA830TurnipDefaults(const std::string& driver_library) {
++    if (const char* off = getenv("HOKKAIDO_A830_SYSMEM"); off != nullptr && off[0] == '0') {
++        return;
++    }
++    // Turnip packages ship libvulkan_freedreno.so; Qualcomm-based ones vulkan.ad*.so.
++    const bool turnip = driver_library.find("freedreno") != std::string::npos ||
++                        driver_library.find("turnip") != std::string::npos;
++    if (!turnip || getenv("TU_DEBUG") != nullptr) {
++        return;
++    }
++    const std::string model = ReadAdrenoModel();
++    if (model.find("830") == std::string::npos) {
++        return;
++    }
++    if (setenv("TU_DEBUG", "sysmem", 0) == 0) {
++        LOG_INFO(Frontend, "[Freedreno] {} with Turnip ({}): TU_DEBUG=sysmem (GMEM hangs on A830)",
++                 model, driver_library);
++    }
++}
++} // namespace
++
+ void JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_initializeGpuDriver(JNIEnv* env,
+                                                                        [[maybe_unused]] jclass clazz,
+                                                                        jstring hook_lib_dir,
+                                                                        jstring custom_driver_dir,
+                                                                        jstring custom_driver_name,
+                                                                        jstring file_redirect_dir) {
++    // Adreno 830 (Snapdragon 8 Elite, Galaxy S25) with a Turnip driver: GMEM rendering hangs the
++    // GPU or draws page-fault garbage there (A8xx Turnip release notes: "Adreno 830 - sysmem-only,
++    // gmem causes GPU hangs"; later builds: "A830 looking glitchy? Add TU_DEBUG=sysmem"). Use
++    // system-memory rendering unless the user set TU_DEBUG (Turnip settings, env.txt) or
++    // turned this off with HOKKAIDO_A830_SYSMEM=0. Qualcomm's own driver is not affected.
++    ApplyA830TurnipDefaults(Common::Android::GetJString(env, custom_driver_name));
++
+     // Log active Freedreno environment variables
+     const char* tu_debug = getenv("TU_DEBUG");
+     const char* fd_debug = getenv("FD_MESA_DEBUG");
+diff --git a/src/common/CMakeLists.txt b/src/common/CMakeLists.txt
+index 3a40ada..8c8f16d 100644
+--- a/src/common/CMakeLists.txt
++++ b/src/common/CMakeLists.txt
+@@ -93,6 +93,8 @@ add_library(
+     overflow.h
+     page_table.cpp
+     page_table.h
++    gpu_floor.cpp
++    gpu_floor.h
+     param_package.cpp
+     param_package.h
+     parent_of_member.h
+diff --git a/src/common/gpu_floor.cpp b/src/common/gpu_floor.cpp
+new file mode 100644
+index 0000000..f0ab105
+--- /dev/null
++++ b/src/common/gpu_floor.cpp
+@@ -0,0 +1,225 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#include "common/gpu_floor.h"
++
++#ifdef __ANDROID__
++
++#include <algorithm>
++#include <cerrno>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++
++#include <dirent.h>
++#include <fcntl.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#include "common/logging.h"
++
++namespace Common::GpuFloor {
++
++// ---- GPU clock floor through KGSL ----
++
++namespace {
++
++struct KgslConstraint {
++    unsigned int type; // 0 none, 1 power level
++    unsigned int context_id;
++    void* data;
++    size_t size;
++};
++struct KgslProperty {
++    unsigned int type;
++    void* value;
++    size_t sizebytes;
++};
++constexpr unsigned int KGSL_PROP_PWR_CONSTRAINT = 0x12;
++#define EDEN_KGSL_IOCTL_SETPROPERTY _IOW(0x09, 0x32, KgslProperty)
++
++constexpr int MaxFds = 4;
++constexpr unsigned MaxIds = 1024;
++constexpr int MaxContexts = 8;
++
++struct Kgsl {
++    std::mutex mutex;
++    bool tried = false;
++    int fds[MaxFds]{};
++    int num_fds = 0;
++    uint8_t owned[MaxFds][MaxIds / 8]{};
++    int was_fds[MaxFds]{};
++    int was_num_fds = 0;
++    uint8_t was_owned[MaxFds][MaxIds / 8]{};
++    struct {
++        int fd;
++        unsigned id;
++    } contexts[MaxContexts]{};
++    int num_contexts = 0;
++    bool host_dcvs = false; // older GPUs: only "highest clock" is taken
++    uint64_t frames = 0;
++};
++
++Kgsl& GetKgsl() {
++    static Kgsl kgsl;
++    return kgsl;
++}
++
++int KgslSet(int fd, unsigned id, unsigned type, unsigned level) {
++    unsigned value = level;
++    KgslConstraint constraint{type, id, &value, sizeof(value)};
++    KgslProperty property{KGSL_PROP_PWR_CONSTRAINT, &constraint, sizeof(constraint)};
++    int result;
++    do {
++        result = ioctl(fd, EDEN_KGSL_IOCTL_SETPROPERTY, &property);
++    } while (result < 0 && (errno == EINTR || errno == EAGAIN));
++    return result < 0 ? -errno : 0;
++}
++
++// This process's descriptors on /dev/kgsl-3d0 and the context ids each owns (the kernel lets a
++// descriptor set a constraint only on its own contexts; type 0 changes nothing).
++void KgslScan(Kgsl& k) {
++    k.num_fds = 0;
++    DIR* dir = opendir("/proc/self/fd");
++    if (dir == nullptr) {
++        return;
++    }
++    char path[64];
++    char target[64];
++    while (dirent* entry = readdir(dir)) {
++        if (k.num_fds >= MaxFds) {
++            break;
++        }
++        const int fd = std::atoi(entry->d_name);
++        if (fd <= 2) {
++            continue;
++        }
++        std::snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
++        const ssize_t length = readlink(path, target, sizeof(target) - 1);
++        if (length <= 0) {
++            continue;
++        }
++        target[length] = '\0';
++        if (std::strncmp(target, "/dev/kgsl-3d", 12) == 0) {
++            k.fds[k.num_fds++] = fd;
++        }
++    }
++    closedir(dir);
++    for (int i = 0; i < k.num_fds; ++i) {
++        std::memset(k.owned[i], 0, sizeof(k.owned[i]));
++        for (unsigned id = 1; id < MaxIds; ++id) {
++            if (KgslSet(k.fds[i], id, 0, 0) == 0) {
++                k.owned[i][id / 8] |= static_cast<uint8_t>(1U << (id % 8));
++            }
++        }
++    }
++}
++
++void KgslApply(Kgsl& k, int percent) {
++    for (int i = 0; i < k.num_contexts; ++i) {
++        const auto& c = k.contexts[i];
++        const unsigned level =
++            percent >= 100 || k.host_dcvs ? 1U : static_cast<unsigned>((std::max)(percent, 2));
++        const int result = percent <= 0 ? KgslSet(c.fd, c.id, 0, 0) : KgslSet(c.fd, c.id, 1, level);
++        if (result != 0) {
++            static int logged = 0;
++            if (logged++ < 3) {
++                LOG_WARNING(Common, "KGSL power constraint {}% on context {}: {}", percent, c.id,
++                            result);
++            }
++        }
++    }
++}
++
++} // namespace
++
++int Percent() {
++    static const int percent = [] {
++        const char* value = std::getenv("EDEN_NX2_GPU_FLOOR");
++        const int p = value != nullptr ? std::atoi(value) : 100;
++        return std::clamp(p, 0, 100);
++    }();
++    return percent;
++}
++
++void BeforeDevice(bool has_queue_hint) {
++    Kgsl& k = GetKgsl();
++    std::scoped_lock lock{k.mutex};
++    const char* off = std::getenv("EDEN_NX2_GPU_FLOOR_KGSL");
++    k.tried = !has_queue_hint && Percent() > 0 && !(off != nullptr && off[0] == '0');
++    k.num_contexts = 0;
++    if (!k.tried) {
++        return;
++    }
++    KgslScan(k);
++    k.was_num_fds = k.num_fds;
++    std::memcpy(k.was_fds, k.fds, sizeof(k.fds));
++    std::memcpy(k.was_owned, k.owned, sizeof(k.owned));
++}
++
++void AfterDevice() {
++    Kgsl& k = GetKgsl();
++    std::scoped_lock lock{k.mutex};
++    if (!k.tried) {
++        return;
++    }
++    KgslScan(k);
++    for (int i = 0; i < k.num_fds; ++i) {
++        int was = -1;
++        for (int j = 0; j < k.was_num_fds; ++j) {
++            if (k.was_fds[j] == k.fds[i]) {
++                was = j;
++            }
++        }
++        for (unsigned id = 1; id < MaxIds && k.num_contexts < MaxContexts; ++id) {
++            const bool owned_now = (k.owned[i][id / 8] >> (id % 8)) & 1;
++            const bool owned_before = was >= 0 && ((k.was_owned[was][id / 8] >> (id % 8)) & 1);
++            if (owned_now && !owned_before) {
++                k.contexts[k.num_contexts++] = {k.fds[i], id};
++            }
++        }
++    }
++    if (k.num_contexts == 0) {
++        LOG_INFO(Common, "GPU clock floor through KGSL: {}",
++                 k.num_fds ? "no kernel context of the Vulkan device found"
++                           : "no /dev/kgsl-3d0 descriptor (not an Adreno with KGSL)");
++        return;
++    }
++    // GMU-managed clocks take 2..100 %; host-DCVS GPUs refuse that with -EINVAL and take only 1.
++    k.host_dcvs = KgslSet(k.contexts[0].fd, k.contexts[0].id, 1, 50) == -EINVAL;
++    KgslSet(k.contexts[0].fd, k.contexts[0].id, 0, 0);
++    KgslApply(k, Percent());
++    LOG_INFO(Common, "GPU clock floor through KGSL: {}% on {} context(s) ({})", Percent(),
++             k.num_contexts, k.host_dcvs ? "host DCVS: highest clock only" : "GMU DCVS");
++}
++
++void Tick() {
++    Kgsl& k = GetKgsl();
++    std::unique_lock lock{k.mutex, std::try_to_lock};
++    if (!lock.owns_lock() || k.num_contexts == 0) {
++        return;
++    }
++    // The rule reaches the GPU's power manager only while the context is registered with it
++    // (again after the GPU slept), and Turnip does not create its contexts with the flag that
++    // would keep it: send it again every 30 frames.
++    if (++k.frames % 30 == 0) {
++        KgslApply(k, Percent());
++    }
++}
++
++} // namespace Common::GpuFloor
++
++#else
++
++namespace Common::GpuFloor {
++int Percent() {
++    return 0;
++}
++void BeforeDevice(bool) {}
++void AfterDevice() {}
++void Tick() {}
++} // namespace Common::GpuFloor
++
++#endif
+diff --git a/src/common/gpu_floor.h b/src/common/gpu_floor.h
+new file mode 100644
+index 0000000..bf8f4a5
+--- /dev/null
++++ b/src/common/gpu_floor.h
+@@ -0,0 +1,39 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#pragma once
++
++// GPU clock floor for Adreno GPUs (Android); no-ops elsewhere.
++//
++// Eden on Switch 2 titles is bound by its GPU thread, so the host GPU idles between
++// submissions, its governor lowers the clock, and each frame's GPU part gets slower (Banana
++// Native measured the same frame at 35 ms right after busy work and 94-98 ms after 2.6 s of
++// idle on an Adreno 840). The floor holds the clock while the GPU has work.
++//
++// - Qualcomm's driver: VK_QCOM_queue_perf_hint, set once on the graphics queue
++//   (vulkan_device.cpp).
++// - Turnip and other drivers without it: the Adreno kernel driver's (KGSL) power constraint on
++//   the kernel contexts the Vulkan device created (the ones this process's /dev/kgsl-3d0
++//   descriptors own after vkCreateDevice and did not own before). The kernel forgets it when
++//   the GPU sleeps, so Tick() sends it again every 30 frames. Method from Banana Native
++//   (dm/gfx/vk_android/vka_dev.c).
++//
++// EDEN_NX2_GPU_FLOOR=<0..100>: percent of the highest clock (default 100; 0 = the driver's own
++// governor). EDEN_NX2_GPU_FLOOR_KGSL=0 leaves the kernel path off. Costs power and heat.
++
++namespace Common::GpuFloor {
++
++/// The floor in percent of the highest clock (0 = off; always 0 off Android).
++int Percent();
++
++/// Right before vkCreateDevice. has_queue_hint: the device gets VK_QCOM_queue_perf_hint, which
++/// does the job itself (its driver's kernel contexts are then left alone).
++void BeforeDevice(bool has_queue_hint);
++
++/// Right after vkCreateDevice: finds the device's kernel contexts and applies the floor.
++void AfterDevice();
++
++/// Once per presented frame, from any thread: renews the kernel floor every 30 frames.
++void Tick();
++
++} // namespace Common::GpuFloor
+diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+index 3bcad3f..8ac3d48 100644
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include <fmt/ranges.h>
+ 
++#include "common/gpu_floor.h"
+ #include "common/logging.h"
+ #include <ranges>
+ #include "common/scope_exit.h"
+@@ -221,6 +222,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
+                                : std::chrono::steady_clock::time_point{};
+     SCOPE_EXIT {
+         render_window.OnFrameDisplayed();
++        Common::GpuFloor::Tick();
+     };
+ 
+     RenderAppletCaptureLayer(framebuffers);
+diff --git a/src/video_core/vulkan_common/vulkan_device.cpp b/src/video_core/vulkan_common/vulkan_device.cpp
+index 06406b5..2f956ac 100644
+--- a/src/video_core/vulkan_common/vulkan_device.cpp
++++ b/src/video_core/vulkan_common/vulkan_device.cpp
+@@ -24,6 +24,7 @@
+ #include "common/fs/fs.h"
+ #include "common/fs/path_util.h"
+ #include "common/literals.h"
++#include "common/gpu_floor.h"
+ #include <ranges>
+ #include "common/settings.h"
+ #include "common/settings_enums.h"
+@@ -789,11 +790,73 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR
+         LOG_INFO(Render_Vulkan, "VK_KHR_cooperative_matrix enabled for guest tensor operations");
+     }
+ 
++    // VK_QCOM_queue_perf_hint (Qualcomm's driver on Adreno): a floor for the GPU clock while
++    // the queue has work. Idea from Banana Native (vka_dev.c): Eden on Switch 2 titles is bound
++    // by the GPU thread, so the GPU idles between submissions, its governor lowers the clock,
++    // and every frame's GPU tail grows (on an Adreno 840 the same frame took 35 ms right after
++    // busy work and 94-98 ms after 2.6 s of idle). EDEN_NX2_GPU_FLOOR=<0..100>: percent of the
++    // highest clock (default 100 on Android, off elsewhere; 0 = the driver's own governor).
++    // Costs power and heat.
++    struct QueuePerfHintFeaturesQCOM {
++        VkStructureType sType;
++        void* pNext;
++        VkBool32 queuePerfHint;
++    };
++    constexpr auto STRUCTURE_TYPE_QUEUE_PERF_HINT_FEATURES = static_cast<VkStructureType>(1000302001);
++    constexpr const char* QUEUE_PERF_HINT_EXTENSION = "VK_QCOM_queue_perf_hint";
++    QueuePerfHintFeaturesQCOM perf_hint_features{STRUCTURE_TYPE_QUEUE_PERF_HINT_FEATURES, nullptr,
++                                                 VK_FALSE};
++    const int gpu_floor = Common::GpuFloor::Percent(); // 0 off desktop
++    bool use_perf_hint = false;
++    if (gpu_floor > 0 && supported_extensions.contains(QUEUE_PERF_HINT_EXTENSION)) {
++        VkPhysicalDeviceFeatures2 query{
++            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
++            .pNext = &perf_hint_features,
++            .features = {},
++        };
++        physical.GetFeatures2(query);
++        if (perf_hint_features.queuePerfHint) {
++            perf_hint_features.pNext = const_cast<void*>(first_next);
++            first_next = &perf_hint_features;
++            loaded_extensions.insert(QUEUE_PERF_HINT_EXTENSION);
++            use_perf_hint = true;
++        }
++    }
++
++    // Without the queue hint (Turnip), the same floor through the kernel driver.
++    Common::GpuFloor::BeforeDevice(use_perf_hint);
++
+     logical = vk::Device::Create(physical, queue_cis, ExtensionListForVulkan(loaded_extensions), first_next, dld);
+ 
+     graphics_queue = logical.GetQueue(graphics_family);
+     present_queue = logical.GetQueue(present_family);
+ 
++    Common::GpuFloor::AfterDevice();
++
++    if (use_perf_hint) {
++        struct PerfHintInfoQCOM {
++            VkStructureType sType;
++            void* pNext;
++            u32 type;  // 2 = FREQUENCY_MAX, 3 = FREQUENCY_SCALED
++            u32 scale; // percent, with FREQUENCY_SCALED
++        };
++        using PFN_SetPerfHint = VkResult(VKAPI_PTR*)(VkQueue, const PerfHintInfoQCOM*);
++        const auto set_perf_hint = reinterpret_cast<PFN_SetPerfHint>(
++            dld.vkGetDeviceProcAddr(*logical, "vkQueueSetPerfHintQCOM"));
++        if (set_perf_hint != nullptr) {
++            const PerfHintInfoQCOM hint{
++                .sType = static_cast<VkStructureType>(1000302000),
++                .pNext = nullptr,
++                .type = gpu_floor >= 100 ? 2u : 3u,
++                .scale = gpu_floor >= 100 ? 0u : static_cast<u32>((std::max)(gpu_floor, 2)),
++            };
++            // No other thread uses the queue yet; the hint stays the queue's state.
++            const VkResult result = set_perf_hint(graphics_queue.GetHandle(), &hint);
++            LOG_INFO(Render_Vulkan, "GPU clock floor (VK_QCOM_queue_perf_hint): {}% -> {}",
++                     gpu_floor, static_cast<int>(result));
++        }
++    }
++
+ #ifdef EGLANTINE_STREAMLINE
+     if (streamline_extensions) {
+         streamline_attached =
+diff --git a/src/video_core/vulkan_common/vulkan_wrapper.h b/src/video_core/vulkan_common/vulkan_wrapper.h
+index 425294f..51033e1 100644
+--- a/src/video_core/vulkan_common/vulkan_wrapper.h
++++ b/src/video_core/vulkan_common/vulkan_wrapper.h
+@@ -888,6 +888,11 @@ public:
+         return dld->vkQueuePresentKHR(queue, &present_info);
+     }
+ 
++    /// Raw handle, for extension entry points the dispatch table does not carry.
++    VkQueue GetHandle() const noexcept {
++        return queue;
++    }
++
+ private:
+     VkQueue queue = nullptr;
+     const DeviceDispatch* dld = nullptr;
