@@ -89,13 +89,45 @@ jobs:
           path: ${{ github.workspace }}/src/android/banana/build/banana
           key: android-banana-${{ hashFiles('src/android/banana/UPSTREAM.txt') }}
 
+      - name: Gradle mirror for Maven Central
+        # Maven Central answers GitHub's runners with 429 Too Many Requests at times. Google's
+        # mirror of it is tried first; the original repositories stay as fallback.
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/mirror.gradle <<'GRADLE'
+          def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          // Before settings.gradle.kts runs, so the mirror comes first and the project's own
+          // repositories (google, gradlePluginPortal, mavenCentral) follow as fallback.
+          beforeSettings { settings ->
+              settings.pluginManagement.repositories { maven { url mirror } }
+              settings.dependencyResolutionManagement.repositories { maven { url mirror } }
+          }
+          // Build script classpaths (not project repositories: the build forbids those).
+          allprojects {
+              buildscript.repositories { maven { url mirror } }
+          }
+          GRADLE
+          {
+            echo "systemProp.org.gradle.internal.http.connectionTimeout=120000"
+            echo "systemProp.org.gradle.internal.http.socketTimeout=120000"
+            echo "systemProp.org.gradle.internal.repository.max.retries=8"
+            echo "systemProp.org.gradle.internal.repository.initial.backoff=2000"
+          } >> ~/.gradle/gradle.properties
+
       - name: Build APK
         env:
           CCACHE: "true"
           CPM_SOURCE_CACHE: ${{ github.workspace }}/.cache/cpm
         run: |
           chmod +x .ci/android/build.sh
-          .ci/android/build.sh -t standard -b Release
+          for attempt in 1 2 3; do
+            if .ci/android/build.sh -t standard -b Release; then
+              exit 0
+            fi
+            echo "::warning::Build attempt $attempt failed; retrying in 90 s (downloads are rate limited at times)"
+            sleep 90
+          done
+          exit 1
 
       - uses: actions/upload-artifact@v4
         with:
