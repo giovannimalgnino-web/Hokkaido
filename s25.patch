@@ -42,12 +42,12 @@ index eacc64a..a40b439 100644
  
      private val driverMap = listOf(
 diff --git a/src/android/app/src/main/jni/native.cpp b/src/android/app/src/main/jni/native.cpp
-index d9d58e0..a490804 100644
+index d9d58e0..8697a4d 100644
 --- a/src/android/app/src/main/jni/native.cpp
 +++ b/src/android/app/src/main/jni/native.cpp
-@@ -810,12 +810,61 @@ jboolean Java_org_yuzu_yuzu_1emu_NativeLibrary_doesUpdateMatchProgram(JNIEnv* en
-     return false;
- }
+@@ -744,6 +744,48 @@ const char* fallback_cpu_detection() {
+ 
+ } // namespace
  
 +namespace {
 +// "Adreno830v2" etc. from the KGSL sysfs node; empty when it can't be read.
@@ -91,9 +91,10 @@ index d9d58e0..a490804 100644
 +}
 +} // namespace
 +
- void JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_initializeGpuDriver(JNIEnv* env,
-                                                                        [[maybe_unused]] jclass clazz,
-                                                                        jstring hook_lib_dir,
+ extern "C" {
+ jint InitFFmpegOnLoad(JavaVM* vm) {
+     av_jni_set_java_vm(vm, nullptr);
+@@ -816,6 +858,13 @@ void JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_initializeGpuDriver(JNIEnv* e
                                                                         jstring custom_driver_dir,
                                                                         jstring custom_driver_name,
                                                                         jstring file_redirect_dir) {
